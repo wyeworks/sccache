@@ -166,7 +166,10 @@ thirtyfour = { version = "0.38.1", default-features = false, features = [
   "rustls",
 ] }
 tokio = { version = "1", features = ["test-util"] }
-tonic = { version = "0.14", default-features = false, features = ["server"] }
+tonic = { version = "0.14", default-features = false, features = [
+  "router",
+  "server",
+] }
 
 [target.'cfg(unix)'.dependencies]
 daemonix = "0.1"
