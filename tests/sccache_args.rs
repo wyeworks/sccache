@@ -64,6 +64,32 @@ fn test_server_conn_failure_errors() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "dist-client", feature = "reapi"))]
+#[test]
+fn test_conflicting_execution_backends_fail_before_startup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[dist]
+scheduler_url = "http://127.0.0.1:1"
+[reapi]
+endpoint = "grpc://127.0.0.1:1"
+"#,
+    )?;
+    Command::new(helpers::SCCACHE_BIN.as_os_str())
+        .arg("--start-server")
+        .env("SCCACHE_CONF", &config)
+        .env("SCCACHE_SERVER_PORT", "0")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "[reapi] and dist.scheduler_url cannot both be enabled",
+        ));
+    Ok(())
+}
+
 #[test]
 #[cfg(feature = "gcs")]
 fn test_gcp_arg_check() -> Result<()> {
