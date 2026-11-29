@@ -15,6 +15,7 @@
 //! Rust worker commands, toolchain inputs and output restoration.
 
 use super::cas::{Blob, Cas};
+use super::client::rpc_code;
 use super::digest::{self, DigestCache, FileStamp};
 use super::input_root::{InputRoot, InputRootFile};
 use super::mapping::{
@@ -813,6 +814,8 @@ pub(super) fn materialize_failure_reason(e: &Error) -> CompileLocallyReason {
         CompileLocallyReason::UnusableResult
     } else if e.is::<UnwritableOutputs>() {
         CompileLocallyReason::UnwritableOutputs
+    } else if rpc_code(e) == Some(tonic::Code::NotFound) {
+        CompileLocallyReason::OutputsNotInCas
     } else {
         // `materialize` gives a type to every error except the CAS's.
         CompileLocallyReason::DownloadingOutputsFailed

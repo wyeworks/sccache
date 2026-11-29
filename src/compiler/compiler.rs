@@ -1099,6 +1099,7 @@ pub enum DistType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReapiOutcome {
     Executed,
+    ExecutedForOutputsNotInCas,
     ActionCacheHit,
     /// Compiled locally, for the reason given.
     CompiledLocally(String),
