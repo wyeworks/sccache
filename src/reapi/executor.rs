@@ -26,6 +26,7 @@ use super::digest::DigestCache;
 use super::execution::{Execution, MissingActionBlobs, QueuedTooLong};
 use super::lookup_pause::LookupPause;
 use super::mapping::{CompileLocallyReason, ReapiCompile, ToolchainKey};
+use super::proto::build::bazel::remote::execution::v2 as remexec;
 use super::remote_compile::{
     ActionOptions, action_blobs, digest_input_root_files, materialize, materialize_failure_reason,
 };
@@ -462,119 +463,159 @@ impl ReapiExecutor {
                 return Err(CompileLocallyReason::ActionCacheLookupFailed);
             }
         };
-        let (outcome, result) = match cached {
-            Some(result) if result.exit_code == 0 => (ReapiOutcome::ActionCacheHit, result),
-            cached => {
-                let Some(execution) = &apis.execution else {
-                    return Err(CompileLocallyReason::NotInActionCache);
-                };
-                if self.on_miss == ReapiOnMiss::Local {
-                    return Err(CompileLocallyReason::NotInActionCache);
-                }
-                if !can_execute {
-                    return Err(CompileLocallyReason::NonLinuxToolchain);
-                }
-                let credentials_version = self.credentials_version();
-                if *self.refused_credentials_version.lock().unwrap() == Some(credentials_version) {
-                    return Err(CompileLocallyReason::ExecutionsRefused);
-                }
-                let slot = tokio::time::timeout(self.queue_timeout, self.local_or_remote_slot())
+        let (skip_cache_lookup, miss_reason) = match cached {
+            Some(result) if result.exit_code == 0 => {
+                match self
+                    .write_outputs(&apis, &reapi_compile, &result, action_digest, out_pretty)
                     .await
-                    .map_err(|_| CompileLocallyReason::NoFreeRemoteSlot)?;
-                let _remote_slot = match slot {
-                    Slot::Local(slot) => {
-                        *local_slot = Some(slot);
-                        return Err(CompileLocallyReason::LocalSlotFree);
+                {
+                    Ok(output) => {
+                        debug!(
+                            "[{out_pretty}]: REAPI action cache hit {}",
+                            action_digest.hash
+                        );
+                        return Ok((ReapiOutcome::ActionCacheHit, output));
                     }
-                    Slot::Remote(slot) => slot,
-                };
-                let permit = self
-                    .execution_pause
-                    .try_lookup()
-                    .ok_or(CompileLocallyReason::ExecutionsPaused)?;
-                let response = async {
-                    self.check_toolchain(
-                        &apis,
-                        execution,
-                        &reapi_compile.toolchain,
-                        &toolchain_files,
-                        out_pretty,
-                    )
-                    .await?;
-                    self.upload_and_execute(
-                        &apis,
-                        execution,
-                        &action,
-                        reapi_compile.program.action_mnemonic(),
-                        cached.is_some(),
-                        out_pretty,
-                    )
-                    .await
+                    Err(CompileLocallyReason::OutputsNotInCas) => {
+                        // Bypass the cached result so the worker can replace its missing blobs.
+                        (true, CompileLocallyReason::OutputsNotInCas)
+                    }
+                    Err(reason) => return Err(reason),
                 }
-                .await;
-                let response = match response {
-                    Ok(response) => {
-                        permit.succeeded();
-                        response
-                    }
-                    Err(reason) => {
-                        if reason == CompileLocallyReason::CredentialsRefused
-                            && let Some(connection) = &self.connection
-                        {
-                            connection.credentials_refused(&apis).await;
-                        }
-                        if reason == CompileLocallyReason::ExecutionsRefused {
-                            self.refuse_executions(credentials_version);
-                        }
-                        if reason == CompileLocallyReason::InputChangedAfterHashing {
-                            self.toolchains.forget(&reapi_compile.toolchain).await;
-                        }
-                        if matches!(
-                            reason,
-                            CompileLocallyReason::UploadFailed
-                                | CompileLocallyReason::ExecutionFailed
-                        ) {
-                            permit.failed();
-                        }
-                        return Err(reason);
-                    }
-                };
-                let result = response
-                    .result
-                    .ok_or(CompileLocallyReason::ExecutionFailed)?;
-                if result.exit_code != 0 {
-                    return Err(CompileLocallyReason::CompileFailedOnWorker);
+            }
+            Some(_) => (true, CompileLocallyReason::NotInActionCache),
+            None => (false, CompileLocallyReason::NotInActionCache),
+        };
+        let Some(execution) = &apis.execution else {
+            return Err(miss_reason);
+        };
+        if self.on_miss == ReapiOnMiss::Local {
+            return Err(miss_reason);
+        }
+        let response = {
+            if !can_execute {
+                return Err(CompileLocallyReason::NonLinuxToolchain);
+            }
+            let credentials_version = self.credentials_version();
+            if *self.refused_credentials_version.lock().unwrap() == Some(credentials_version) {
+                return Err(CompileLocallyReason::ExecutionsRefused);
+            }
+            let slot = tokio::time::timeout(self.queue_timeout, self.local_or_remote_slot())
+                .await
+                .map_err(|_| CompileLocallyReason::NoFreeRemoteSlot)?;
+            let _remote_slot = match slot {
+                Slot::Local(slot) => {
+                    *local_slot = Some(slot);
+                    return Err(CompileLocallyReason::LocalSlotFree);
                 }
-                let outcome = if response.cached_result {
-                    ReapiOutcome::ActionCacheHit
-                } else {
-                    ReapiOutcome::Executed
-                };
-                (outcome, result)
+                Slot::Remote(slot) => slot,
+            };
+            let permit = self
+                .execution_pause
+                .try_lookup()
+                .ok_or(CompileLocallyReason::ExecutionsPaused)?;
+            let response = async {
+                self.check_toolchain(
+                    &apis,
+                    execution,
+                    &reapi_compile.toolchain,
+                    &toolchain_files,
+                    out_pretty,
+                )
+                .await?;
+                self.upload_and_execute(
+                    &apis,
+                    execution,
+                    &action,
+                    reapi_compile.program.action_mnemonic(),
+                    skip_cache_lookup,
+                    out_pretty,
+                )
+                .await
+            }
+            .await;
+            match response {
+                Ok(response) => {
+                    permit.succeeded();
+                    response
+                }
+                Err(reason) => {
+                    if reason == CompileLocallyReason::CredentialsRefused
+                        && let Some(connection) = &self.connection
+                    {
+                        connection.credentials_refused(&apis).await;
+                    }
+                    if reason == CompileLocallyReason::ExecutionsRefused {
+                        self.refuse_executions(credentials_version);
+                    }
+                    if reason == CompileLocallyReason::InputChangedAfterHashing {
+                        self.toolchains.forget(&reapi_compile.toolchain).await;
+                    }
+                    if matches!(
+                        reason,
+                        CompileLocallyReason::UploadFailed | CompileLocallyReason::ExecutionFailed
+                    ) {
+                        permit.failed();
+                    }
+                    return Err(reason);
+                }
             }
         };
-        match materialize(&apis.cas, &reapi_compile, &result).await {
-            Ok(output) => {
-                debug!("[{}]: REAPI {outcome:?} {}", out_pretty, action_digest.hash);
-                Ok((outcome, output))
-            }
+        let result = response
+            .result
+            .ok_or(CompileLocallyReason::ExecutionFailed)?;
+        if result.exit_code != 0 {
+            return Err(CompileLocallyReason::CompileFailedOnWorker);
+        }
+        let outcome = if response.cached_result {
+            ReapiOutcome::ActionCacheHit
+        } else if miss_reason == CompileLocallyReason::OutputsNotInCas {
+            ReapiOutcome::ExecutedForOutputsNotInCas
+        } else {
+            ReapiOutcome::Executed
+        };
+        let written = self
+            .write_outputs(&apis, &reapi_compile, &result, action_digest, out_pretty)
+            .await;
+        if matches!(written, Err(CompileLocallyReason::OutputsNotInCas)) {
+            warn!(
+                "[{out_pretty}]: Compiling locally: missing CAS outputs after Execute for {}",
+                action_digest.hash
+            );
+        }
+        let output = written?;
+        debug!("[{out_pretty}]: REAPI {outcome:?} {}", action_digest.hash);
+        Ok((outcome, output))
+    }
+
+    async fn write_outputs(
+        &self,
+        apis: &Arc<ServerApis>,
+        compile: &ReapiCompile,
+        result: &remexec::ActionResult,
+        action_digest: &remexec::Digest,
+        out_pretty: &str,
+    ) -> std::result::Result<process::Output, CompileLocallyReason> {
+        match materialize(&apis.cas, compile, result).await {
+            Ok(output) => Ok(output),
             Err(e) => {
                 if is_refused_read(&e)
                     && let Some(connection) = &self.connection
                 {
-                    connection.credentials_refused(&apis).await;
+                    connection.credentials_refused(apis).await;
                     return Err(CompileLocallyReason::CredentialsRefused);
                 }
                 let reason = materialize_failure_reason(&e);
                 // Avoid repeated warnings for unusable cached results.
                 let log_level = match reason {
                     CompileLocallyReason::UnusableResult
-                    | CompileLocallyReason::WorkerRootInOutput => log::Level::Debug,
+                    | CompileLocallyReason::WorkerRootInOutput
+                    | CompileLocallyReason::OutputsNotInCas => log::Level::Debug,
                     _ => log::Level::Warn,
                 };
                 log!(
                     log_level,
-                    "[{}]: Compiling locally: action cache result {}: {:#}",
+                    "[{}]: REAPI outputs for {}: {:#}",
                     out_pretty,
                     action_digest.hash,
                     e
@@ -1235,6 +1276,68 @@ mod test {
         assert_eq!(outcome, DistType::Reapi(ReapiOutcome::ActionCacheHit));
     }
 
+    #[test_case(|result| result.output_files[0].contents.clear() ; "missing file")]
+    #[test_case(|result| result.stdout_digest = Some(crate::reapi::digest::of_bytes(b"evicted stdout")) ; "missing stdout")]
+    fn test_missing_cas_outputs_trigger_reexecution(change: fn(&mut remexec::ActionResult)) {
+        let fixture = executing_fixture(FakeServer::default());
+        fixture.put_result_in_action_cache(change);
+        let mut executor = fixture.executor();
+        executor.linux_toolchain = true;
+        assert_eq!(
+            fixture.compile_with(&executor).0,
+            DistType::Reapi(ReapiOutcome::ExecutedForOutputsNotInCas)
+        );
+        assert_eq!(
+            std::fs::read(fixture.dir.path().join("ws").join(RLIB)).unwrap(),
+            b"remote rlib"
+        );
+        assert_eq!(
+            fixture.compile_with(&executor).0,
+            DistType::Reapi(ReapiOutcome::ActionCacheHit)
+        );
+        assert_eq!(executor.action_cache_counts(), (2, 0));
+        // One toolchain check and one compile.
+        assert_eq!(fixture.server.execute_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_missing_cas_outputs_respect_local_only_miss_policy() {
+        let mut fixture = executing_fixture(FakeServer::default());
+        fixture.config.on_miss = ReapiOnMiss::Local;
+        fixture.put_result_in_action_cache(|result| result.output_files[0].contents.clear());
+        let mut executor = fixture.executor();
+        executor.linux_toolchain = true;
+        assert_eq!(
+            fixture.compile_with(&executor).0,
+            compiled_locally("outputs not in the REAPI CAS")
+        );
+        assert_eq!(
+            fixture
+                .server
+                .find_missing_blobs_calls
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(fixture.server.execute_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_missing_cas_outputs_after_reexecution_compile_locally() {
+        let fixture = executing_fixture(FakeServer {
+            worker_outputs_not_in_cas: true,
+            ..Default::default()
+        });
+        fixture.put_result_in_action_cache(|result| result.output_files[0].contents.clear());
+        let mut executor = fixture.executor();
+        executor.linux_toolchain = true;
+        assert_eq!(
+            fixture.compile_with(&executor).0,
+            compiled_locally("outputs not in the REAPI CAS")
+        );
+        assert_eq!(fixture.server.execute_calls.load(Ordering::SeqCst), 2);
+        assert!(!fixture.dir.path().join("ws").join(RLIB).exists());
+    }
+
     #[test_case(true ; "upload refused")]
     #[test_case(false ; "execute refused")]
     fn test_new_token_lifts_execution_refusal(refuse_upload: bool) {
@@ -1590,7 +1693,7 @@ mod test {
 
     #[test_case(|result| result.exit_code = 1, "not in the action cache" ; "cached compiler failure")]
     #[test_case(|result| result.stderr_raw.clear(), "unusable action cache result" ; "invalid metadata")]
-    #[test_case(|result| result.output_files[0].contents.clear(), "failed to download the outputs" ; "missing blob")]
+    #[test_case(|result| result.output_files[0].contents.clear(), "outputs not in the REAPI CAS" ; "missing blob")]
     fn test_successful_rpcs_do_not_pause_lookups_when_results_are_unusable(
         change: fn(&mut remexec::ActionResult),
         reason: &str,
@@ -1627,7 +1730,7 @@ mod test {
     #[test_case::test_case(
         // Without inline contents, the client downloads the rlib from the CAS, which lacks it.
         |result| result.output_files[0].contents.clear(),
-        "failed to download the outputs" ;
+        "outputs not in the REAPI CAS" ;
         "rlib missing from the cas"
     )]
     fn test_a_result_that_cant_be_used_compiles_locally(

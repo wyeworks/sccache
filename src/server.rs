@@ -1939,6 +1939,9 @@ pub struct ReapiStats {
     pub action_cache_lookups: u64,
     #[serde(default)]
     pub action_cache_misses: u64,
+    /// Also counted in `executions`.
+    #[serde(default)]
+    pub executions_for_outputs_not_in_cas: u64,
 }
 
 impl std::ops::AddAssign for ReapiStats {
@@ -1947,6 +1950,7 @@ impl std::ops::AddAssign for ReapiStats {
         self.action_cache_lookups += rhs.action_cache_lookups;
         self.action_cache_misses += rhs.action_cache_misses;
         self.executions += rhs.executions;
+        self.executions_for_outputs_not_in_cas += rhs.executions_for_outputs_not_in_cas;
         for (k, v) in rhs.local_compilations {
             *self.local_compilations.entry(k).or_default() += v;
         }
@@ -2080,6 +2084,11 @@ impl ServerStats {
             }
             DistType::Reapi(ReapiOutcome::Executed) => {
                 self.reapi.get_or_insert_default().executions += 1;
+            }
+            DistType::Reapi(ReapiOutcome::ExecutedForOutputsNotInCas) => {
+                let reapi = self.reapi.get_or_insert_default();
+                reapi.executions += 1;
+                reapi.executions_for_outputs_not_in_cas += 1;
             }
             DistType::Reapi(ReapiOutcome::CompiledLocally(reason)) => {
                 *self
@@ -2233,6 +2242,11 @@ impl ServerStats {
                 "REAPI action cache misses"
             );
             set_stat!(stats_vec, reapi.executions, "REAPI executions");
+            set_stat!(
+                stats_vec,
+                reapi.executions_for_outputs_not_in_cas,
+                "REAPI executions for missing outputs"
+            );
             set_stat!(
                 stats_vec,
                 reapi.local_compilations.values().sum::<usize>(),
@@ -2853,6 +2867,8 @@ mod tests {
             let mut stats = ServerStats::default();
             for _ in 0..n {
                 stats.count_dist_type(DistType::Reapi(ReapiOutcome::ActionCacheHit));
+                stats.count_dist_type(DistType::Reapi(ReapiOutcome::Executed));
+                stats.count_dist_type(DistType::Reapi(ReapiOutcome::ExecutedForOutputsNotInCas));
                 stats.count_dist_type(DistType::Reapi(ReapiOutcome::CompiledLocally(
                     "staticlib crate type".to_owned(),
                 )));
@@ -2866,6 +2882,13 @@ mod tests {
         let mut writer = StringWriter::new();
         stats.print(&mut writer, false);
         let output = writer.get_output();
+        assert_eq!(stats.reapi.as_ref().unwrap().executions, 6);
+        assert!(
+            output.lines().any(|line| {
+                line.starts_with("REAPI executions for missing outputs") && line.ends_with(" 3")
+            }),
+            "missing from:\n{output}"
+        );
         assert!(
             output
                 .lines()
