@@ -122,7 +122,7 @@ Each call carries a `RequestMetadata` with sccache's name and version and an ID 
 - Each action has a 9-minute timeout. An action that runs out of time compiles locally and doesn't count toward the pause, and sccache stops waiting for an execution after 10 minutes.
 - A server older than REAPI v2.1 isn't used until sccache restarts.
 - A server that refuses the credentials when sccache connects isn't used until sccache restarts or the credentials change: a new auth token, or new headers from the credential helper. A server that refuses them later, with UNAUTHENTICATED, or with PERMISSION_DENIED to a lookup or a download, is connected to again, and if it refuses them again, the same applies.
-- A server that answers PERMISSION_DENIED to an upload or an execution, as for credentials that may only read, is used only for lookups until sccache restarts.
+- After PERMISSION_DENIED on an upload or execution, sccache continues to use the action cache and compiles misses locally until the credentials change or sccache restarts.
 - If an input changes between hashing and upload, sccache compiles locally and hashes the input again on the next compile.
 - A toolchain without rustc or std isn't used until it changes. A rustc whose `rustc -vV` prints `commit-hash: unknown` always compiles locally.
 

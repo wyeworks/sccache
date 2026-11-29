@@ -47,7 +47,6 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
@@ -82,7 +81,7 @@ pub(crate) struct ReapiExecutor {
     local_slots: Option<Arc<Semaphore>>,
     remote_slots: Option<Arc<Semaphore>>,
     queue_timeout: Duration,
-    executions_refused: AtomicBool,
+    refused_credentials_version: Mutex<Option<u64>>,
     toolchain_checks: Mutex<HashMap<ToolchainKey, Arc<ToolchainCheck>>>,
     action_options: Arc<ActionOptions>,
 }
@@ -134,7 +133,7 @@ impl ReapiExecutor {
                 .remote_slots
                 .map(|slots| Arc::new(Semaphore::new(slots.get().min(Semaphore::MAX_PERMITS)))),
             queue_timeout: Duration::from_secs(config.queue_timeout_secs.unwrap_or(60).min(3600)),
-            executions_refused: AtomicBool::new(false),
+            refused_credentials_version: Mutex::default(),
             toolchain_checks: Mutex::default(),
             action_options: Arc::new(ActionOptions::new(config)),
         }
@@ -379,6 +378,24 @@ impl ReapiExecutor {
         .unwrap_or(Err(CompileLocallyReason::ExecutionTimedOut))
     }
 
+    fn credentials_version(&self) -> u64 {
+        self.connection
+            .as_ref()
+            .map_or(0, |connection| connection.credentials_version())
+    }
+
+    fn refuse_executions(&self, credentials_version: u64) {
+        let mut refused = self.refused_credentials_version.lock().unwrap();
+        // An in-flight execution may have used credentials that have since changed.
+        if self.credentials_version() == credentials_version
+            && refused.replace(credentials_version) != Some(credentials_version)
+        {
+            warn!(
+                "REAPI: the server refused an upload or execution; compiling misses locally until the credentials change or sccache restarts"
+            );
+        }
+    }
+
     async fn look_up(
         &self,
         reapi_compile: ReapiCompile,
@@ -457,7 +474,8 @@ impl ReapiExecutor {
                 if !can_execute {
                     return Err(CompileLocallyReason::NonLinuxToolchain);
                 }
-                if self.executions_refused.load(Ordering::Relaxed) {
+                let credentials_version = self.credentials_version();
+                if *self.refused_credentials_version.lock().unwrap() == Some(credentials_version) {
                     return Err(CompileLocallyReason::ExecutionsRefused);
                 }
                 let slot = tokio::time::timeout(self.queue_timeout, self.local_or_remote_slot())
@@ -506,7 +524,7 @@ impl ReapiExecutor {
                             connection.credentials_refused(&apis).await;
                         }
                         if reason == CompileLocallyReason::ExecutionsRefused {
-                            self.executions_refused.store(true, Ordering::Relaxed);
+                            self.refuse_executions(credentials_version);
                         }
                         if reason == CompileLocallyReason::InputChangedAfterHashing {
                             self.toolchains.forget(&reapi_compile.toolchain).await;
@@ -1184,24 +1202,26 @@ mod test {
         );
     }
 
-    #[test]
-    fn test_a_cache_miss_uploads_and_executes() {
-        let fixture = Fixture::with_server(
+    fn executing_fixture(mut server: FakeServer) -> Fixture {
+        server.executes_actions = true;
+        server.worker_rustc_commit_hash = Mutex::new(Some("abc123".into()));
+        server.worker_outputs = Mutex::new(
+            [(
+                ".sccache-build/debug/deps/libfoo.rlib".to_owned(),
+                b"remote rlib".to_vec(),
+            )]
+            .into(),
+        );
+        Fixture::with_server(
             Eligibility::Eligible,
             tokio::runtime::Runtime::new().unwrap(),
-            FakeServer {
-                executes_actions: true,
-                worker_rustc_commit_hash: Mutex::new(Some("abc123".into())),
-                worker_outputs: Mutex::new(
-                    [(
-                        ".sccache-build/debug/deps/libfoo.rlib".to_owned(),
-                        b"remote rlib".to_vec(),
-                    )]
-                    .into(),
-                ),
-                ..Default::default()
-            },
-        );
+            server,
+        )
+    }
+
+    #[test]
+    fn test_a_cache_miss_uploads_and_executes() {
+        let fixture = executing_fixture(FakeServer::default());
         let mut executor = fixture.executor();
         executor.linux_toolchain = true;
         let (outcome, _) = fixture.compile_with(&executor);
@@ -1213,6 +1233,96 @@ mod test {
         );
         let (outcome, _) = fixture.compile_with(&executor);
         assert_eq!(outcome, DistType::Reapi(ReapiOutcome::ActionCacheHit));
+    }
+
+    #[test_case(true ; "upload refused")]
+    #[test_case(false ; "execute refused")]
+    fn test_new_token_lifts_execution_refusal(refuse_upload: bool) {
+        let fixture = executing_fixture(FakeServer::default());
+        let (token, write_token) = auth_token::test::token_file(fixture.dir.path(), Duration::ZERO);
+        let mut options = read_connect_options(&fixture.config).unwrap();
+        options.auth_token = Some(token.clone());
+        let mut executor = fixture.executor();
+        executor.linux_toolchain = true;
+        executor.connection = Some(Connection::new(options));
+        let server = &fixture.server;
+        let refusal = if refuse_upload {
+            &server.upload_error
+        } else {
+            &server.execute_error
+        };
+        *refusal.lock().unwrap() = Some(tonic::Code::PermissionDenied);
+        let calls = || {
+            (
+                server.batch_update_blobs_calls.load(Ordering::SeqCst),
+                server.execute_calls.load(Ordering::SeqCst),
+            )
+        };
+        let refused = compiled_locally("server refused execution");
+        assert_eq!(fixture.compile_with(&executor).0, refused);
+        let first_calls = calls();
+        *refusal.lock().unwrap() = None;
+        fixture
+            .runtime
+            .block_on(auth_token::test::read_again_now(&token));
+        assert_eq!(fixture.compile_with(&executor).0, refused);
+        assert_eq!(calls(), first_calls);
+
+        let old_version = executor.credentials_version();
+        write_token("second");
+        fixture
+            .runtime
+            .block_on(auth_token::test::read_again_now(&token));
+        *refusal.lock().unwrap() = Some(tonic::Code::PermissionDenied);
+        assert_eq!(fixture.compile_with(&executor).0, refused);
+        assert_ne!(calls(), first_calls);
+        executor.refuse_executions(old_version);
+        *refusal.lock().unwrap() = None;
+        let second_calls = calls();
+        assert_eq!(fixture.compile_with(&executor).0, refused);
+        assert_eq!(calls(), second_calls);
+
+        write_token("third");
+        fixture
+            .runtime
+            .block_on(auth_token::test::read_again_now(&token));
+        assert_eq!(
+            fixture.compile_with(&executor).0,
+            DistType::Reapi(ReapiOutcome::Executed)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_helper_headers_lift_execution_refusal() {
+        use crate::reapi::credential_helper::test::script_helper;
+
+        let fixture = executing_fixture(FakeServer {
+            execute_error: Some(tonic::Code::PermissionDenied).into(),
+            ..Default::default()
+        });
+        let first = r#"{"headers": {"x": ["first"]}}"#;
+        let helper = Arc::new(script_helper(fixture.dir.path(), first));
+        let mut options = read_connect_options(&fixture.config).unwrap();
+        options.credential_helper = Some(helper.clone());
+        let mut executor = fixture.executor();
+        executor.linux_toolchain = true;
+        executor.connection = Some(Connection::new(options));
+        let refused = compiled_locally("server refused execution");
+        assert_eq!(fixture.compile_with(&executor).0, refused);
+        *fixture.server.execute_error.lock().unwrap() = None;
+
+        helper.expire();
+        fixture.runtime.block_on(helper.renew()).unwrap();
+        assert_eq!(fixture.compile_with(&executor).0, refused);
+
+        script_helper(fixture.dir.path(), r#"{"headers": {"x": ["second"]}}"#);
+        helper.expire();
+        fixture.runtime.block_on(helper.renew()).unwrap();
+        assert_eq!(
+            fixture.compile_with(&executor).0,
+            DistType::Reapi(ReapiOutcome::Executed)
+        );
     }
 
     #[test_case("ws/src/lib.rs" ; "source file")]
